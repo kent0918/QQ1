@@ -37,6 +37,13 @@ input:focus,select:focus{border-color:#60a5fa;box-shadow:0 0 0 3px rgba(96,165,2
 .status-badge{display:inline-block;padding:5px 12px;border-radius:999px;font-size:.85rem;font-weight:700;background:rgba(56,189,248,.14);color:#38bdf8;border:1px solid rgba(56,189,248,.28)}
 .actions-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
 .actions-left{display:flex;flex-wrap:wrap;gap:8px}
+.actions-right{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.switch-label{display:inline-flex;align-items:center;gap:8px;background:rgba(2,6,23,.45);border:1px solid var(--border);border-radius:999px;padding:6px 12px;font-size:.86rem;font-weight:700;color:#e2e8f0;cursor:pointer;user-select:none}
+.switch-label input{position:absolute;opacity:0;width:0;height:0}
+.switch-track{position:relative;width:38px;height:22px;border-radius:999px;background:#475569;transition:.2s;flex-shrink:0}
+.switch-track::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:999px;background:#fff;transition:.2s}
+.switch-label input:checked + .switch-track{background:var(--green)}
+.switch-label input:checked + .switch-track::after{transform:translateX(16px)}
 .seg{display:flex;background:#0f172a;border:1px solid var(--border);border-radius:999px;padding:4px;gap:4px}
 .seg button{border:0;background:transparent;color:var(--muted);padding:7px 14px;border-radius:999px;font-weight:700;cursor:pointer;font-size:.88rem}
 .seg button.active{background:#2563eb;color:#fff}
@@ -132,9 +139,16 @@ input:focus,select:focus{border-color:#60a5fa;box-shadow:0 0 0 3px rgba(96,165,2
         <button id="addSiteBtn" class="btn btn-primary" type="button">＋ 新增網站</button>
         <button id="addFolderBtn" class="btn btn-ghost" type="button">📁 新增資料夾</button>
       </div>
-      <div class="seg" id="viewSeg">
-        <button type="button" data-view="folders" class="active">📁 資料夾</button>
-        <button type="button" data-view="all">▦ 全部</button>
+      <div class="actions-right">
+        <label class="switch-label" title="增刪改網站、資料夾或排序時，自動同步至已登入的 Google 雲端">
+          <input id="autoSyncToggle" type="checkbox" checked />
+          <span class="switch-track"></span>
+          <span>增刪改自動同步</span>
+        </label>
+        <div class="seg" id="viewSeg">
+          <button type="button" data-view="folders" class="active">📁 資料夾</button>
+          <button type="button" data-view="all">▦ 全部</button>
+        </div>
       </div>
     </div>
   </div>
@@ -233,6 +247,7 @@ googleProvider.setCustomParameters({ prompt: "select_account" });
 
 const STORAGE_KEY_PREFIX = "fav_cloud_sync_v1_";
 const SYNC_CODE_KEY = "fav_current_sync_code";
+const AUTO_SYNC_KEY = "fav_auto_sync";
 const SCALE_KEY = "fav_card_scale";
 const VIEW_KEY = "fav_view_mode";
 const MIN_SCALE = 25, MAX_SCALE = 130;
@@ -245,6 +260,8 @@ const DEFAULT_SITES = [
 ];
 
 let currentSyncCode = localStorage.getItem(SYNC_CODE_KEY) || "default-sync-code";
+let autoSyncEnabled = localStorage.getItem(AUTO_SYNC_KEY) !== "false";
+let autoSyncTimer = null;
 let currentUser = null;
 let sites = [], folders = [];
 let currentFolderId = null;
@@ -254,7 +271,7 @@ let isDragging = false, draggedId = null, selectedIcon = "📁";
 const $ = id => document.getElementById(id);
 const syncCodeInput=$("syncCodeInput"), statusBadge=$("statusBadge"), cardsGrid=$("cardsGrid"), foldersGrid=$("foldersGrid");
 const searchInput=$("searchInput"), categoryFilter=$("categoryFilter"), browserFilter=$("browserFilter");
-const scaleSlider=$("scaleSlider"), scaleValue=$("scaleValue");
+const scaleSlider=$("scaleSlider"), scaleValue=$("scaleValue"), autoSyncToggle=$("autoSyncToggle");
 const googleLoginBtn=$("googleLoginBtn"), googleLogoutBtn=$("googleLogoutBtn"), userInfo=$("userInfo"), userAvatar=$("userAvatar"), userLabel=$("userLabel");
 
 function setStatus(t){ statusBadge.textContent=t; }
@@ -286,7 +303,29 @@ function loadLocalSites(){
 }
 function saveLocalSites(update=true){ localStorage.setItem(getLocalKey(currentSyncCode),JSON.stringify(sites)); if(update) setStatus(`已儲存網站（本機已存｜${new Date().toLocaleTimeString()}）`); }
 function saveFolders(update=true){ localStorage.setItem(getFolderKey(currentSyncCode),JSON.stringify(folders)); if(update) saveLocalSites(); }
-function saveAll(){ saveLocalSites(false); saveFolders(false); setStatus(`已儲存（本機已存｜${new Date().toLocaleTimeString()}）`); }
+
+function scheduleAutoSync(){
+  if(!autoSyncEnabled){
+    setStatus(`已存至本機（自動同步已關閉｜${new Date().toLocaleTimeString()}）`);
+    return;
+  }
+  if(!currentUser){
+    setStatus(`已存至本機（尚未登入 Google，登入後可自動同步｜${new Date().toLocaleTimeString()}）`);
+    return;
+  }
+  setStatus(`已存至本機，準備自動同步至雲端...`);
+  if(autoSyncTimer) clearTimeout(autoSyncTimer);
+  autoSyncTimer = setTimeout(()=>{
+    autoSyncTimer = null;
+    pushToCloud({silent:true});
+  }, 600);
+}
+
+function saveAll(){
+  saveLocalSites(false);
+  saveFolders(false);
+  scheduleAutoSync();
+}
 
 function getCloudRef(){
   if(!currentUser) return null;
@@ -294,14 +333,15 @@ function getCloudRef(){
   return ref(db, `users/${currentUser.uid}/bookmarks/${codeKey}`);
 }
 
-async function pushToCloud(){
-  saveAll();
+async function pushToCloud(options={silent:false}){
+  saveLocalSites(false);
+  saveFolders(false);
   if(!currentUser){
     setStatus(`已存至本機（尚未登入 Google，無法同步至雲端｜同步碼：${currentSyncCode}）`);
     return;
   }
   try{
-    setStatus(`正在同步至 Google 帳號（${currentUser.email || currentUser.displayName}）...`);
+    if(!options.silent) setStatus(`正在同步至 Google 帳號（${currentUser.email || currentUser.displayName}）...`);
     const targetRef = getCloudRef();
     await set(targetRef, {
       updatedAt: Date.now(),
@@ -310,7 +350,8 @@ async function pushToCloud(){
       sites,
       folders
     });
-    setStatus(`雲端同步成功（${currentUser.email || "Google 帳號"}｜${new Date().toLocaleTimeString()}）`);
+    const modeTag = autoSyncEnabled ? "自動同步已開" : "手動同步";
+    setStatus(`已同步至雲端（${modeTag}｜${new Date().toLocaleTimeString()}）`);
   }catch(e){
     setStatus("雲端同步失敗，已保留於本機："+e.message);
   }
@@ -332,7 +373,8 @@ async function pullFromCloud(silentIfEmpty=false){
         sites = data.sites;
         folders = Array.isArray(data.folders) ? data.folders : [];
         if(!folders.length) deriveFoldersFromCategories();
-        saveAll();
+        saveLocalSites(false);
+        saveFolders(false);
         renderAll();
         setStatus(`雲端拉取成功（共 ${sites.length} 筆｜${new Date().toLocaleTimeString()}）`);
         return;
@@ -370,6 +412,7 @@ async function loginWithGoogle(){
 
 async function logoutGoogle(){
   try{
+    if(autoSyncTimer){ clearTimeout(autoSyncTimer); autoSyncTimer = null; }
     await signOut(auth);
     setStatus("已登出 Google 帳號（仍可使用本機資料）");
   }catch(e){
@@ -442,7 +485,7 @@ function renderFolders(){
     el.querySelector('[data-act="del"]').onclick=e=>{ e.stopPropagation(); deleteFolder(f); };
     el.addEventListener("dragover",e=>{ e.preventDefault(); el.classList.add("drag-over"); });
     el.addEventListener("dragleave",()=>el.classList.remove("drag-over"));
-    el.addEventListener("drop",e=>{ e.preventDefault(); el.classList.remove("drag-over"); if(!draggedId) return; const s=sites.find(x=>x.id===draggedId); if(!s) return; s.folderId=f.id; s.category=f.name; saveAll(); renderAll(); setStatus(`已把「${s.name}」移到「${f.name}」`); });
+    el.addEventListener("drop",e=>{ e.preventDefault(); el.classList.remove("drag-over"); if(!draggedId) return; const s=sites.find(x=>x.id===draggedId); if(!s) return; s.folderId=f.id; s.category=f.name; saveAll(); renderAll(); });
     foldersGrid.appendChild(el);
   });
 }
@@ -581,6 +624,21 @@ $("renameFolderBtn").onclick=()=>{ const f=folderOf(currentFolderId); if(f) open
 $("deleteFolderBtn").onclick=()=>{ const f=folderOf(currentFolderId); if(f) deleteFolder(f); };
 document.querySelectorAll("#viewSeg button").forEach(b=>b.onclick=()=>{ viewMode=b.dataset.view; localStorage.setItem(VIEW_KEY,viewMode); if(viewMode==="all") currentFolderId=null; renderAll(); });
 
+autoSyncToggle.addEventListener("change", ()=>{
+  autoSyncEnabled = autoSyncToggle.checked;
+  localStorage.setItem(AUTO_SYNC_KEY, String(autoSyncEnabled));
+  if(autoSyncEnabled){
+    if(currentUser){
+      pushToCloud({silent:true});
+    } else {
+      setStatus("已開啟增刪改自動同步（登入 Google 後生效）");
+    }
+  } else {
+    if(autoSyncTimer){ clearTimeout(autoSyncTimer); autoSyncTimer = null; }
+    setStatus("已關閉增刪改自動同步（需手動按「立即雲端同步」）");
+  }
+});
+
 $("applySyncBtn").onclick=()=>{
   const c=syncCodeInput.value.trim(); if(!c) return;
   currentSyncCode=c; localStorage.setItem(SYNC_CODE_KEY,currentSyncCode);
@@ -588,7 +646,7 @@ $("applySyncBtn").onclick=()=>{
   if(currentUser) pullFromCloud(true);
 };
 $("pullCloudBtn").onclick=()=>pullFromCloud(false);
-$("pushCloudBtn").onclick=pushToCloud;
+$("pushCloudBtn").onclick=()=>pushToCloud({silent:false});
 googleLoginBtn.onclick=loginWithGoogle;
 googleLogoutBtn.onclick=logoutGoogle;
 
@@ -607,6 +665,7 @@ onAuthStateChanged(auth, async (user)=>{
 });
 
 (function init(){
+  autoSyncToggle.checked = autoSyncEnabled;
   syncCodeInput.value=currentSyncCode;
   applyScale(localStorage.getItem(SCALE_KEY)||"70");
   loadLocalSites();
